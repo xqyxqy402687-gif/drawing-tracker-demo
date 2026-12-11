@@ -301,22 +301,20 @@ svg { display:block; flex-shrink:0 }
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const esc = (value = '') => String(value).replace(/[&<>"']/g, character => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));
-const fmt = new Intl.DateTimeFormat('zh-CN', {hour:'2-digit', minute:'2-digit', hour12:false});
+const BEIJING_OFFSET = 8 * 3600000;
+const fmt = new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',hour12:false});
 const pad = number => String(number).padStart(2, '0');
-const dateKey = date => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-const localDate = key => new Date(+key.slice(0, 4), +key.slice(5, 7) - 1, +key.slice(8, 10));
-const today = () => dateKey(new Date());
-function plusDays(key, step) {
-  const date = localDate(key);
-  date.setDate(date.getDate() + step);
-  return dateKey(date);
-}
-const weekDay = key => (localDate(key).getDay() + 6) % 7;
+const beijingClock = (time = Date.now()) => new Date(time + BEIJING_OFFSET);
+const dateKey = time => beijingClock(time).toISOString().slice(0,10);
+const dayStart = key => Date.parse(key + 'T00:00:00+08:00');
+const today = () => dateKey(Date.now());
+const plusDays = (key, step) => dateKey(dayStart(key) + step * 86400000);
+const weekDay = key => (beijingClock(dayStart(key)).getUTCDay() + 6) % 7;
 const monday = key => plusDays(key, -weekDay(key));
 const thisWeek = () => monday(today());
 const weekDates = week => Array.from({length:7}, (_, day) => plusDays(week, day));
 const inWeek = (key, start) => key >= start && key < plusDays(start, 7);
-const daysSince = (first, last) => Math.round((localDate(last) - localDate(first)) / 86400000);
+const daysSince = (first, last) => Math.round((dayStart(last) - dayStart(first)) / 86400000);
 const weekdayNames = ['一','二','三','四','五','六','日'];
 const monthDay = key => `${+key.slice(5, 7)}月${+key.slice(8, 10)}日`;
 const fullDate = key => `${key.slice(0, 4)}年${monthDay(key)}`;
@@ -327,12 +325,14 @@ const weekNumber = week => {
 };
 const dotDate = key => key.replaceAll('-', '.');
 const rangeText = week => `${dotDate(week)} — ${dotDate(plusDays(week, 6))}`;
-const periods = () => [...new Set([ARCHIVE, DEMO, ...Array.from({length:12}, (_, i) => plusDays(thisWeek(), -i * 7))])].sort();
+const periods = () => [...new Set([ARCHIVE, DEMO, ...Object.keys(data.settled || {}),
+  ...Array.from({length:12}, (_, i) => plusDays(thisWeek(), -i * 7))])].sort();
 const id = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 const last = values => values.at(-1);
 const ARCHIVE = '2026-10-05';
 const DEMO = '2026-10-12';
 const KEY = 'practice-demo-v1';
+const STATS_CACHE = 'practice-demo-week-cache-v2';
 const palette = ['#d2edf8','#e4efd5','#f3d8dc','#e0cdb9'];
 const progressColors = ['#a7cfe0','#bdcfab','#e3adb7','#c0a58a'];
 const storedSwitches = {daily:true, weekly:false};
@@ -352,89 +352,63 @@ function demoData() {
       const plan = configs[index];
       const date = `2026-10-${pad(day)}`;
       return {id:`sample-${i}`, planId:plan.id, name:plan.name, date, count, images:[], note:'',
-        time:new Date(2026,9,day,12,i).getTime(), repeat:plan.repeat, credit:true,
+        time:dayStart(date) + (720 + i) * 60000, repeat:plan.repeat, credit:true,
         color:[0,1,2,3][i % 4], sample:true};
     })
   };
 }
 let loadingFailed = false;
+const simulations = new Set((new URLSearchParams(location.search).get('simulate') || '').split(/[,+ ]/));
+function failOnce(scenario) {
+  if (simulations.delete(scenario)) throw new Error(`Simulated ${scenario} failure`);
+}
+function uniqueById(items) {
+  return [...new Map(items.map(item => [item.id,item])).values()];
+}
 function loadData() {
   try {
     const raw = localStorage.getItem(KEY);
-    if (raw) {
-      const loaded = JSON.parse(raw);
-      if (Array.isArray(loaded.records) && Array.isArray(loaded.plans)) return loaded;
+    const loaded = raw === null ? demoData() : JSON.parse(raw);
+    if (!Array.isArray(loaded?.records) || !Array.isArray(loaded?.plans)) throw new Error('Invalid practice data');
+    if (loaded.schema !== 2) {
+      loaded.records = uniqueById(loaded.records).map(record => ({...record,
+        date:!record.sample && Number.isFinite(record.time) ? dateKey(record.time) : record.date,
+        batchId:record.batchId || record.id, credit:record.credit === true, guest:record.guest ?? !record.sample
+      }));
+      loaded.plans = uniqueById(loaded.plans);
+      loaded.schema = 2;
     }
-    const fresh = demoData();
-    localStorage.setItem(KEY, JSON.stringify(fresh));
-    return fresh;
+    return loaded;
   } catch {
     loadingFailed = true;
     return demoData();
   }
 }
 let data = loadData();
-const simulations = new Set((new URLSearchParams(location.search).get('simulate') || '').split(/[,+ ]/));
-function failOnce(scenario) {
-  if (simulations.delete(scenario)) throw new Error(`Simulated ${scenario} failure`);
-}
-function commit(change, scenario = 'save') {
-  const next = structuredClone(data);
-  change(next);
-  if (scenario) failOnce(scenario);
+function writeData(next) {
   localStorage.setItem(KEY, JSON.stringify(next));
   data = next;
 }
+function commit(change, scenario = 'save', now = Date.now()) {
+  if (loadingFailed) throw new Error('Practice data could not be read');
+  // Settle before applying a change so a new action cannot rewrite a completed week.
+  settleWeeks(data,now);
+  const next = structuredClone(data);
+  change(next);
+  if (scenario) failOnce(scenario);
+  writeData(next);
+}
 const ui = {
-  page:'home', week:data.real ? thisWeek() : DEMO, uploadPlan:null, signedIn:false,
+  page:'home', week:data.real ? thisWeek() : DEMO, uploadPlan:null, signedIn:last(data.capacity || [])?.limit === 8,
   galleryTime:'all', galleryPlan:'all', dropdown:false, gridScroll:0, manageFilter:'all', layers:[]
 };
 const currentLayer = () => last(ui.layers);
 const visiblePlans = () => data.plans.filter(plan => plan.closed?.status !== 'deleted');
 const configOn = (plan, day) => last(plan.versions.filter(version => version.on <= day))?.config || plan.versions[0].config;
-const changesBefore = (plan, day) => last(plan.pauses.filter(change => change.date <= day))?.paused || false;
-const recordsFor = planId => data.records.filter(record => record.planId === planId);
-function autoEnd(plan, day) {
-  // Check each rule period so a later rule does not rewrite an earlier automatic ending.
-  for (let i = 0; i < plan.versions.length; i += 1) {
-    const {on,config} = plan.versions[i];
-    if (on > day) break;
-    const next = plan.versions[i + 1]?.on;
-    const within = date => date <= day && (!next || date < next);
-    if (config.end === 'date' && config.endDate) {
-      const date = config.endDate < on ? on : config.endDate;
-      if (within(date)) return {date, time:localDate(date).getTime(), status:'ended'};
-    }
-    if (config.end === 'target') {
-      const hit = recordsFor(plan.id)[config.target - 1];
-      if (!hit) continue;
-      const date = hit.date < on ? on : hit.date;
-      if (within(date)) return {date, time:hit.date < on ? localDate(on).getTime() : hit.time, status:'ended'};
-    }
-  }
-  return null;
-}
-function closing(plan, day) {
-  const end = autoEnd(plan, day);
-  if (!plan.closed) return end;
-  // Deletion hides an already ended plan from management but retains its actual end for history.
-  if (plan.closed.prior) return plan.closed.prior;
-  return end && end.time < plan.closed.time ? end : plan.closed;
-}
-function statusOf(plan, day = today()) {
-  if (plan.closed?.status === 'deleted') return 'deleted';
-  const closed = closing(plan, day);
-  if (closed && closed.date <= day) return closed.status;
-  if (day < configOn(plan, day).start) return 'future';
-  return changesBefore(plan, day) ? 'paused' : 'active';
-}
-const statusName = {active:'进行中', future:'尚未开始', paused:'已暂停', ended:'已结束', stopped:'已终止'};
-const slotCount = () => visiblePlans().filter(plan => ['active','future'].includes(statusOf(plan))).length;
-const maxActive = () => ui.signedIn ? 8 : 4;
-function practiceRecords() {
-  const deletedIds = new Set(data.plans.filter(plan => plan.closed?.status === 'deleted').map(plan => plan.id));
-  return data.records.filter(record => !deletedIds.has(record.planId));
-}
+const eventTime = event => event.time ?? dayStart(event.date);
+const createdAt = plan => plan.createdTime ?? dayStart(plan.versions[0].on);
+const pausedAt = (plan, time) => last(plan.pauses.filter(change => eventTime(change) <= time))?.paused || false;
+const practiceRecords = (store = data) => store.records.filter(record => record.credit === true);
 const didUpload = key => practiceRecords().some(record => record.date === key);
 function streakAt(key, records, carry = false) {
   const dates = new Set(records.map(record => record.date));
@@ -448,29 +422,91 @@ function streakAt(key, records, carry = false) {
   return count;
 }
 const streak = () => streakAt(today(), practiceRecords(), true);
-const countWorks = records => records.reduce((total, record) => total + record.count, 0);
-const uploadsFor = week => practiceRecords().filter(record => inWeek(record.date, week));
+const countWorks = records => records.reduce((total, record) => total + (record.sample ? record.count : record.images?.length ?? record.count), 0);
+const uploadsFor = (week, store = data) => store.records.filter(record => inWeek(record.date, week));
+const byTime = (a,b) => eventTime(a) - eventTime(b);
+function autoEnd(plan, credits) {
+  for (let i = 0; i < plan.versions.length; i += 1) {
+    const {on,config} = plan.versions[i];
+    const next = plan.versions[i + 1]?.on;
+    if (config.end === 'date' && config.endDate) {
+      const date = config.endDate < on ? on : config.endDate;
+      if (!next || date < next) return {date,time:dayStart(date),status:'ended'};
+    }
+    if (config.end === 'target') {
+      const hit = credits[config.target - 1];
+      if (!hit) continue;
+      const date = hit.date < on ? on : hit.date;
+      if (!next || date < next) return {date,time:hit.date < on ? dayStart(on) : eventTime(hit),status:'ended',creditId:hit.id};
+    }
+  }
+  return null;
+}
+function planTimeline(store) {
+  const creditsByPlan = new Map();
+  for (const record of practiceRecords(store).sort(byTime)) {
+    if (!creditsByPlan.has(record.planId)) creditsByPlan.set(record.planId,[]);
+    creditsByPlan.get(record.planId).push(record);
+  }
+  return store.plans.slice().sort((a,b) => createdAt(a) - createdAt(b)).map(plan => {
+    const credits = creditsByPlan.get(plan.id) || [];
+    const automatic = autoEnd(plan,credits);
+    const manual = plan.closed?.prior || plan.closed;
+    const closed = [automatic,manual].filter(Boolean).sort(byTime)[0];
+    return {plan,credits,automatic,closed,created:createdAt(plan)};
+  });
+}
+function statusAt(item, day, time) {
+  if (item.closed && eventTime(item.closed) <= time) return item.closed.status;
+  if (day < configOn(item.plan,day).start) return 'future';
+  return pausedAt(item.plan,time) ? 'paused' : 'active';
+}
+function statusOf(plan) {
+  if (plan.closed?.status === 'deleted') return 'deleted';
+  const item = planTimeline(data).find(entry => entry.plan.id === plan.id);
+  return statusAt(item,today(),Date.now());
+}
+const statusName = {active:'进行中',future:'尚未开始',paused:'已暂停',ended:'已结束',stopped:'已终止'};
+const maxActive = () => ui.signedIn ? 8 : 4;
+function capacityAt(store, time) {
+  return last((store.capacity || []).filter(change => change.time <= time))?.limit ?? 4;
+}
+function slotsAt(timeline, time) {
+  return timeline.filter(item => item.created <= time && (!item.closed || eventTime(item.closed) > time));
+}
+const slotCount = () => slotsAt(planTimeline(data),Date.now()).length;
+function slotAvailableFor(plan) {
+  return slotsAt(planTimeline(data),Date.now()).slice(0,maxActive()).some(item => item.plan.id === plan.id);
+}
 function repeatText(config, short = false) {
   if (config.repeat === 'daily') return '每天';
   if (config.repeat === 'weekly') return `每周${config.weekly}次`;
   return short ? `每周 ${config.days.map(day => weekdayNames[day]).join('/')}` : `每周${config.days.map(day => weekdayNames[day]).join('、')}`;
 }
-function stateFor(plan, config, day) {
-  const weekly = config.repeat === 'weekly';
-  const target = weekly ? config.weekly : 1;
-  const relevant = data.records.filter(record => record.planId === plan.id && record.credit && (weekly ? inWeek(record.date, monday(day)) : record.date === day));
-  return {weekly, count:Math.min(target, relevant.length), target, done:relevant.length >= target,
-    finished:relevant[target - 1]?.time || 0};
-}
-function duePlans(day = today()) {
-  return visiblePlans().flatMap(plan => {
-    const config = configOn(plan, day);
-    if (statusOf(plan, day) !== 'active' || (config.repeat === 'fixed' && !config.days.includes(weekDay(day)))) return [];
-    return [{plan, config, ...stateFor(plan, config, day)}];
+const scheduledOn = (config,day) => config.repeat !== 'fixed' || config.days.includes(weekDay(day));
+function duePlans(day = today(), time = Date.now()) {
+  const timeline = planTimeline(data);
+  const slotted = new Set(slotsAt(timeline,time).slice(0,maxActive()));
+  return timeline.flatMap(item => {
+    const {plan,credits,automatic,closed} = item;
+    const config = configOn(plan,day);
+    if (plan.closed?.status === 'deleted' || !scheduledOn(config,day)) return [];
+    const weekly = config.repeat === 'weekly';
+    const target = weekly ? config.weekly : 1;
+    const relevant = credits.filter(record => eventTime(record) <= time && (weekly ? inWeek(record.date,monday(day)) : record.date === day));
+    const done = relevant.length >= target;
+    const endedToday = closed && closed === automatic && automatic.date === day && eventTime(automatic) <= time
+      && relevant.some(record => record.id === automatic.creditId && record.date === day);
+    if (!endedToday && (!slotted.has(item) || statusAt(item,day,time) !== 'active')) return [];
+    const threshold = relevant[target - 1];
+    const complete = endedToday || done;
+    return [{plan,config,weekly,target,count:Math.min(target,relevant.length),done:complete,
+      canUpload:!complete || Boolean(endedToday) || threshold?.date === day,
+      finished:eventTime(threshold || relevant.at(-1) || {time:0})}];
   });
 }
 function chooseUpload(force = false) {
-  const rows = duePlans();
+  const rows = duePlans().filter(item => item.canUpload);
   if (!force && rows.some(item => item.plan.id === ui.uploadPlan)) return;
   ui.uploadPlan = (rows.find(item => !item.done) || last(rows.slice().sort((a,b) => a.finished - b.finished)))?.plan.id || null;
 }
@@ -485,45 +521,213 @@ function moveAfterUpload(previousRows, planId) {
   if (next) ui.uploadPlan = next.plan.id;
   else chooseUpload(true);
 }
-function hasWeekPlan(plan, week, records) {
-  if (records.some(record => record.planId === plan.id)) return true;
-  const terminal = closing(plan, today());
-  return weekDates(week).some(day => {
-    const started = day >= configOn(plan, day).start && day >= plan.versions[0].on;
-    if (!started || changesBefore(plan, day)) return false;
-    if (!terminal || day < terminal.date) return true;
-    return day === terminal.date && terminal.time > localDate(day).getTime() && terminal.time > plan.createdTime;
-  });
+function eligibleDays(item, timeline, store, week, through) {
+  const days = new Set();
+  for (const day of weekDates(week)) {
+    if (day > through) break;
+    const config = configOn(item.plan,day);
+    if (day < config.start || !scheduledOn(config,day)) continue;
+    const start = dayStart(day);
+    const end = dayStart(plusDays(day,1));
+    // Eligibility can change within a day when a plan is created, released, resumed, or the quota changes.
+    const events = new Set([start]);
+    for (const entry of timeline) {
+      events.add(entry.created);
+      if (entry.closed) events.add(eventTime(entry.closed));
+    }
+    for (const change of item.plan.pauses) events.add(eventTime(change));
+    for (const change of store.capacity || []) events.add(change.time);
+    const eligible = [...events].some(time => time >= start && time < end && !pausedAt(item.plan,time)
+      && slotsAt(timeline,time).slice(0,capacityAt(store,time)).includes(item));
+    if (eligible) days.add(day);
+  }
+  return days;
+}
+function configForWeek(plan,week) {
+  return {id:plan.id,color:plan.color,...configOn(plan,plusDays(week,6))};
+}
+function livePlanRow(item, timeline, store, week, reference, through = plusDays(week,6)) {
+  const {plan,credits,closed} = item;
+  const config = configForWeek(plan,week);
+  const weekCredits = credits.filter(record => inWeek(record.date,week) && record.date <= through);
+  if (!weekCredits.length && (item.created >= dayStart(plusDays(through,1)) || (closed && eventTime(closed) <= dayStart(week)))) return null;
+  const cutoffDay = dateKey(reference);
+  const lastDueDay = config.repeat === 'weekly' && cutoffDay < through ? cutoffDay : through;
+  const days = eligibleDays(item,timeline,store,week,lastDueDay);
+  for (const record of weekCredits) days.add(record.date);
+  if (![...days].some(day => day <= cutoffDay)) return null;
+  if (config.repeat === 'weekly') {
+    const cutoff = Math.min(reference,dayStart(plusDays(week,7)) - 1);
+    const stopped = closed?.status === 'stopped' && eventTime(closed) <= cutoff;
+    const ended = closed?.status === 'ended' && eventTime(closed) <= cutoff;
+    if (stopped || (!ended && pausedAt(plan,cutoff))) return null;
+  }
+  const target = config.repeat === 'weekly' ? (days.size ? config.weekly : 0) : days.size;
+  if (!target) return null;
+  const complete = config.repeat === 'weekly' ? weekCredits.length : new Set(weekCredits.map(record => record.date)).size;
+  return {config,target,completed:Math.min(target,complete)};
+}
+function deletionProgress(plan, time) {
+  const day = dateKey(time);
+  const week = monday(day);
+  const timeline = planTimeline(data);
+  return livePlanRow(timeline.find(item => item.plan.id === plan.id),timeline,data,week,time,day);
+}
+function weekPlanRow(item, timeline, store, week, reference) {
+  const {plan} = item;
+  if (plan.closed?.status !== 'deleted' || eventTime(plan.closed) > reference) {
+    return livePlanRow(item,timeline,store,week,reference);
+  }
+  if (!item.credits.length || week > monday(plan.closed.date)) return null;
+  if (week === monday(plan.closed.date)) {
+    if ('archiveProgress' in plan.closed) return plan.closed.archiveProgress;
+    // Older saves did not store the row at deletion time. Reconstruct up to the deletion date.
+    return livePlanRow(item,timeline,store,week,eventTime(plan.closed) - 1,plan.closed.date);
+  }
+  return livePlanRow(item,timeline,store,week,reference);
+}
+function totals(rows, activeDays, count) {
+  return {target:rows.reduce((sum,row) => sum + row.target,0),
+    complete:rows.reduce((sum,row) => sum + row.completed,0),
+    fulfilled:rows.filter(row => row.target && row.completed === row.target).length,
+    rate:rows.length || count ? Math.round(activeDays.size * 100 / 7) : null};
+}
+function calculateWeek(week, store, reference) {
+  const uploads = uploadsFor(week,store);
+  const records = uploads.filter(record => record.credit);
+  const activeDays = new Set(records.map(record => record.date));
+  const creditCounts = Object.create(null);
+  for (const record of records) creditCounts[record.planId] = (creditCounts[record.planId] || 0) + 1;
+  const rows = [];
+  if (week === DEMO || week === ARCHIVE) {
+    for (const config of store.archive || []) {
+      const target = config.repeat === 'daily' ? 7 : config.days.length;
+      rows.push({config,target,completed:Math.min(target,creditCounts[config.id] || 0)});
+    }
+  }
+  const timeline = planTimeline(store);
+  for (const item of timeline) {
+    const row = weekPlanRow(item,timeline,store,week,reference);
+    if (row) rows.push(row);
+  }
+  const current = monday(dateKey(reference)) === week;
+  const lastDay = current ? dateKey(reference) : plusDays(week,6);
+  const continuous = streakAt(lastDay,practiceRecords(store),current);
+  return {rows,creditCounts,activeDays,count:records.length,work:countWorks(uploads),continuous,...totals(rows,activeDays,records.length)};
+}
+const encodeWeek = stats => ({...stats,activeDays:[...stats.activeDays]});
+const decodeWeek = stats => ({...stats,activeDays:new Set(stats.activeDays)});
+function settleWeeks(store, now = Date.now()) {
+  const current = monday(dateKey(now));
+  const from = store.settledThrough || [ARCHIVE,...store.plans.map(plan => monday(plan.versions[0].on)),
+    ...store.records.map(record => monday(record.date))].sort()[0];
+  if (from >= current) return false;
+  store.settled ??= {};
+  for (let week = from; week < current; week = plusDays(week,7)) {
+    const snapshot = calculateWeek(week,store,dayStart(plusDays(week,7)) - 1);
+    const previousCount = store.settled[plusDays(week,-7)]?.activeDays.length || 0;
+    if (snapshot.rows.length || snapshot.count || snapshot.work) {
+      store.settled[week] = encodeWeek({...snapshot,
+        delta:snapshot.count && previousCount ? snapshot.activeDays.size - previousCount : null});
+    }
+  }
+  store.settledThrough = current;
+  return true;
+}
+function persistSettlement() {
+  if (loadingFailed || !settleWeeks(data)) return;
+  try { writeData(data); } catch { /* Keep settled data in memory if storage is full. */ }
+}
+const emptyWeek = () => ({rows:[],creditCounts:{},activeDays:new Set(),count:0,work:0,continuous:0,target:0,complete:0,fulfilled:0,rate:null});
+function readWeekCache() {
+  try {
+    const cached = JSON.parse(localStorage.getItem(STATS_CACHE));
+    return cached && typeof cached === 'object' && !Array.isArray(cached) ? cached : {};
+  } catch { return {}; }
+}
+const weekCache = readWeekCache();
+function cacheWeek(week, stats) {
+  const snapshot = encodeWeek(stats);
+  if (JSON.stringify(weekCache[week]) === JSON.stringify(snapshot)) return;
+  weekCache[week] = snapshot;
+  // Cache only the statistics, never the images, and bound cache size.
+  for (const key of Object.keys(weekCache).sort().slice(0,-16)) delete weekCache[key];
+  try { localStorage.setItem(STATS_CACHE,JSON.stringify(weekCache)); } catch { /* In-memory cache remains available. */ }
+}
+function growthRows(stats, week) {
+  // A deletion may relabel historical detail, but the settled report keeps its original rows and totals.
+  const rows = stats.rows.slice();
+  const details = rows.slice();
+  const creditedPlans = new Set(practiceRecords().map(record => record.planId));
+  for (const plan of data.plans) {
+    if (plan.closed?.status !== 'deleted') continue;
+    const index = details.findIndex(row => row.config.id === plan.id);
+    const completed = stats.creditCounts[plan.id] || 0;
+    if (completed && week < thisWeek()) {
+      const row = {config:details[index]?.config || configForWeek(plan,week),archived:true,completed};
+      if (index === -1) details.push(row);
+      else details[index] = {...details[index],...row};
+    } else if (!creditedPlans.has(plan.id)) {
+      if (index !== -1) details.splice(index,1);
+      const counted = rows.findIndex(row => row.config.id === plan.id);
+      if (counted !== -1) rows.splice(counted,1);
+    }
+  }
+  return {...stats,rows,details,...totals(rows,stats.activeDays,stats.count)};
+}
+function unavailableWeek(week) {
+  const cached = !simulations.has('stats-no-cache') && weekCache[week];
+  if (Array.isArray(cached?.activeDays) && Array.isArray(cached?.details)) {
+    return {...decodeWeek(cached),stale:true};
+  }
+  return {...emptyWeek(),details:[],unavailable:true};
 }
 function weekStats(week) {
-  const records = uploadsFor(week);
-  const archived = week === DEMO || week === ARCHIVE;
-  const configs = [
-    ...(archived ? data.archive : []),
-    ...visiblePlans().filter(plan => hasWeekPlan(plan, week, records)).map(plan => ({id:plan.id,color:plan.color,...configOn(plan, plusDays(week, 6))}))
-  ];
-  const rows = configs.map(config => {
-    const target = config.repeat === 'weekly' ? config.weekly : config.repeat === 'daily' ? 7 : config.days.length;
-    const credits = records.filter(record => record.planId === config.id && record.credit);
-    const completed = config.repeat === 'weekly' ? credits.length : new Set(credits.map(record => record.date)).size;
-    return {config, target, completed:Math.min(target, completed)};
-  });
-  const activeDays = new Set(records.map(record => record.date));
-  const sustained = new Set(records.filter(record => record.repeat !== 'weekly').map(record => record.date));
-  return {rows, records, activeDays, sustained,
-    rate:Math.round(sustained.size * 100 / 7), count:records.length, work:countWorks(records),
-    target:rows.reduce((sum, row) => sum + row.target, 0),
-    complete:rows.reduce((sum, row) => sum + row.completed, 0),
-    fulfilled:rows.filter(row => row.target > 0 && row.completed === row.target).length};
+  if (loadingFailed || simulations.has('stats') || simulations.has('stats-no-cache')) return unavailableWeek(week);
+  try {
+    persistSettlement();
+    const settled = data.settled?.[week];
+    const stats = week < thisWeek() ? (settled ? decodeWeek(settled) : emptyWeek()) : calculateWeek(week,data,Date.now());
+    const result = growthRows(stats,week);
+    cacheWeek(week,result);
+    return result;
+  } catch {
+    return unavailableWeek(week);
+  }
 }
-function reportWeekFor(base, realTime = false) {
-  if (base !== thisWeek() && (realTime || base !== DEMO)) return null;
-  const previous = plusDays(base, -7);
-  const onlyReal = realTime || base !== DEMO;
-  const qualifies = week => uploadsFor(week).some(record => !onlyReal || !record.sample);
-  return qualifies(base) && qualifies(previous) ? previous : null;
+function reportStats(week) {
+  persistSettlement();
+  const snapshot = data.settled?.[week];
+  return snapshot?.count ? decodeWeek(snapshot) : null;
 }
-const profileReport = () => data.real ? reportWeekFor(thisWeek(), true) : reportWeekFor(DEMO);
+function reportWeekFor(base) {
+  const week = (base === thisWeek() || (base === DEMO && !data.real)) ? plusDays(base,-7) : base;
+  return reportStats(week) ? week : null;
+}
+const profileReport = () => reportWeekFor(data.real ? thisWeek() : DEMO);
+function mergeGuestBatches(store) {
+  // Both account modes use the same local store. Promote only pending batches in place.
+  const migrated = new Set(store.migratedBatches || []);
+  const records = new Map();
+  const batches = new Set();
+  const ordered = [...store.records.filter(record => !record.guest), ...store.records.filter(record => record.guest)];
+  for (const record of ordered) {
+    if (record.guest) {
+      if (migrated.has(record.batchId)) continue;
+      migrated.add(record.batchId);
+    }
+    if (records.has(record.id) || batches.has(record.batchId)) continue;
+    records.set(record.id,record.guest ? {...record,guest:false} : record);
+    batches.add(record.batchId);
+  }
+  store.records = [...records.values()].sort(byTime);
+  store.migratedBatches = [...migrated];
+  store.plans = uniqueById(store.plans);
+}
+function changeCapacity(store, limit, time) {
+  store.capacity ??= [];
+  if (capacityAt(store,time) !== limit) store.capacity.push({limit,time});
+}
 const reminderPlans = () => data.switches.daily ? duePlans().filter(item => item.plan.remind) : [];
 const reminderAvailable = () => reminderPlans().some(item => !item.done);
 
@@ -562,6 +766,8 @@ function homePage() {
   const rows = duePlans(day);
   const done = rows.filter(item => item.done).length;
   chooseUpload();
+  const uploadRows = rows.filter(item => item.canUpload);
+  const archiveOnly = uploadRows.find(item => item.plan.id === ui.uploadPlan)?.done;
   return `${heading(`${fullDate(day)} · 周${weekdayNames[weekDay(day)]}`, '今日练一点', `连续打卡${streak()}天，保持自己的节奏`, '', 'home-title')}
     <button type="button" class="card create-entry" ${action('new-plan')} ${disabled(slotCount() >= maxActive())} aria-label="创建练习计划">
       <span class="circle plan">${icon('plan',22)}</span><span><b>创建你的专属计划</b><small>${slotCount() >= maxActive() ? '已达计划上限，可在我的计划中管理' : '定好内容与时间，让每天都有方向'}</small></span><span class="circle add">${icon('plus',24)}</span>
@@ -573,32 +779,37 @@ function homePage() {
         <div><b>${esc(item.config.name)}</b><span class="quiet">${repeatText(item.config)} · 目标 ${item.config.qty} ${item.config.unit}</span></div>
         <span class="plan-state done-label">${item.done ? (item.weekly ? '本周已完成' : '已完成') : item.weekly ? `本周 ${item.count}/${item.target} 次` : '待完成'}</span>
       </div>`).join('') : emptyBox('今日暂无练习计划，创建一个计划开始练习。')}</div>
-      <p class="tiny-rule">完成后仍可上传；已达标后作品不重复计入进度。</p>
+      <p class="tiny-rule">达标当日可继续上传，作品仅归档。</p>
     </section>
     <section class="upload-area" id="upload-area" tabindex="-1">
-      <h2>作品上传</h2><div class="upload-meta"><div class="upload-tabs" aria-label="上传所属计划">${rows.map(({plan,config}) => `<button type="button" ${action('select-upload')} ${arg(plan.id)} ${pressed(ui.uploadPlan === plan.id)}>${esc(config.name)}</button>`).join('')}</div><span>本周已上传 ${countWorks(uploadsFor(thisWeek()))} 幅</span></div>
-      ${rows.length ? `<button type="button" class="card upload-button" ${action('pick')} ${disabled(compressing)}><span class="circle">${icon('plus',24)}</span><strong>${compressing ? '图片处理中…' : '选择作品图片'}</strong><small>保存后记为一次有效打卡</small></button>` : `<div class="card empty upload-empty">暂无可上传计划<br>符合今日执行规则的计划将在这里显示</div>`}
+      <h2>作品上传</h2><div class="upload-meta"><div class="upload-tabs" aria-label="上传所属计划">${uploadRows.map(({plan,config}) => `<button type="button" ${action('select-upload')} ${arg(plan.id)} ${pressed(ui.uploadPlan === plan.id)}>${esc(config.name)}</button>`).join('')}</div><span>本周已上传 ${countWorks(uploadsFor(thisWeek()))} 幅</span></div>
+      ${uploadRows.length ? `<button type="button" class="card upload-button" ${action('pick')} ${disabled(compressing)}><span class="circle">${icon('plus',24)}</span><strong>${compressing ? '图片处理中…' : '选择作品图片'}</strong><small>${archiveOnly ? '保存后仅归档作品' : '保存后记为一次有效打卡'}</small></button>` : `<div class="card empty upload-empty">暂无可上传计划<br>符合今日执行规则的计划将在这里显示</div>`}
     </section>
     <aside class="note"><strong>页面提醒：每日 19:30 聚合提醒</strong><br>周报提醒为周一 9:00；页面关闭时不保证触发。</aside>`;
+}
+const progressRatio = (complete,target) => target ? `${complete}/${target}` : '—';
+function progressBar(label, complete, target, color = progressColors[0]) {
+  return target ? `<div class="progress-line" role="progressbar" aria-label="${esc(label)}" aria-valuenow="${complete}" aria-valuemin="0" aria-valuemax="${target}"><i style="width:${complete * 100 / target}%;background:${color || progressColors[0]}"></i></div>` : '';
 }
 function growthPage() {
   const week = ui.week;
   const stats = weekStats(week);
   const options = periods();
   const index = options.indexOf(week);
-  const current = week === DEMO || week === thisWeek();
+  const current = week === thisWeek();
   const report = reportWeekFor(week);
-  const reportStats = report && weekStats(report);
+  const reportSummary = report && reportStats(report);
   const share = `<button type="button" class="share-button" ${action('share')}>${icon('share',16)} 分享</button>`;
   return `${heading('练习复盘', '成长轨迹', '', share)}
-    <div class="card metrics"><div><span>周坚持率</span><strong>${stats.rate}%</strong><span>${current ? '本周 ' : ''}${stats.sustained.size} / 7 天</span></div><div><span>周计划完成进度</span><strong>${stats.target ? `${stats.complete}/${stats.target}` : '—'}</strong><span>${stats.target ? '按计划分别统计' : '暂无目标计划'}</span></div></div>
+    <div class="card metrics"><div><span>周坚持率</span><strong>${stats.unavailable ? '暂不可用' : stats.rate === null ? '—' : `${stats.rate}%`}</strong>${stats.rate === null ? '' : `<span>${stats.activeDays.size} / 7 天</span>`}${stats.stale ? '<span>未更新</span>' : ''}</div><div><span>周计划完成进度</span><strong>${stats.unavailable ? '暂不可用' : progressRatio(stats.complete,stats.target)}</strong>${progressBar('周计划完成进度',stats.complete,stats.target)}${stats.stale ? '<span>未更新</span>' : ''}</div></div>
     <section class="card calendar-week"><header class="row-between"><strong>${current ? '本周打卡' : '该周打卡'}</strong><span>${monthDay(week)}–${monthDay(plusDays(week,6))} · 第${weekNumber(week)}周</span></header>
-      <ol class="week-days">${weekDates(week).map((day,i) => `<li><div class="week-cell ${stats.activeDays.has(day) ? 'hit' : ''}" aria-label="${monthDay(day)} ${stats.activeDays.has(day) ? '有打卡' : '未打卡'}">${stats.activeDays.has(day) ? icon('checked',14) : ''}${+day.slice(-2)}</div><span>${weekdayNames[i]}</span></li>`).join('')}</ol>
-      <p class="tiny-rule">同一天多次打卡按1个活跃日统计</p>
+      ${stats.unavailable ? emptyBox('暂不可用') : `<ol class="week-days">${weekDates(week).map((day,i) => `<li><div class="week-cell ${stats.activeDays.has(day) ? 'hit' : ''}" aria-label="${monthDay(day)} ${stats.activeDays.has(day) ? '有打卡' : '未打卡'}">${stats.activeDays.has(day) ? icon('checked',14) : ''}${+day.slice(-2)}</div><span>${weekdayNames[i]}</span></li>`).join('')}</ol>
+      <p class="tiny-rule">同一天多次打卡按1个活跃日统计</p>`}
     </section>
-    <section><div class="section-head period-heading"><h2>计划完成情况</h2><div class="period"><button type="button" aria-label="上一可查看周" ${action('period')} ${arg(-1)} ${disabled(index <= 0)}>${icon('left',15)}</button><span>${current && week !== DEMO ? '本周' : `第${weekNumber(week)}周`}<small>${week.slice(0,4)}.${week.slice(5,7)}.${week.slice(8,10)}</small></span><button type="button" aria-label="下一可查看周" ${action('period')} ${arg(1)} ${disabled(index === options.length - 1)}>${icon('right',15)}</button></div></div>
-    <div class="card progress-list">${!stats.rows.length ? emptyBox('暂无该周练习记录') : stats.rows.map(({config, target, completed}) => `<div class="progress-item"><div class="row-between"><span>${esc(config.name)}·${config.qty}${config.unit}·${repeatText(config)}</span><span>${completed} / ${target}</span></div><div class="progress-line" role="progressbar" aria-label="${esc(config.name)}" aria-valuenow="${completed}" aria-valuemin="0" aria-valuemax="${target}"><i style="width:${target ? completed * 100 / target : 0}%;background:${progressColors[config.color % 4]}"></i></div></div>`).join('')}</div></section>
-    ${report ? `<button type="button" class="report-link row-between" ${action('growth-report')}><span><strong>上周成长周报</strong><span>上周练习${reportStats.activeDays.size}天，记录${reportStats.work}件作品</span></span><span class="arrow">查看 &gt;</span></button>` : ''}`;
+    <section><div class="section-head period-heading"><h2>计划完成情况</h2><div class="period"><button type="button" aria-label="上一可查看周" ${action('period')} ${arg(-1)} ${disabled(index <= 0)}>${icon('left',15)}</button><span>${current ? '本周' : `第${weekNumber(week)}周`}<small>${week.slice(0,4)}.${week.slice(5,7)}.${week.slice(8,10)}</small></span><button type="button" aria-label="下一可查看周" ${action('period')} ${arg(1)} ${disabled(index === options.length - 1)}>${icon('right',15)}</button></div></div>
+    <div class="card progress-list">${stats.unavailable ? emptyBox('暂不可用') : !stats.details.length ? emptyBox('—') : stats.details.map(({config,target,completed,archived}) => `<div class="progress-item"><div class="row-between"><span>${esc(config.name)}·${config.qty}${config.unit}·${repeatText(config)}</span><span>${archived ? `已归档 · 已完成 ${completed} 次` : progressRatio(completed,target)}</span></div>${archived ? '' : progressBar(config.name,completed,target,progressColors[config.color % 4])}</div>`).join('')}</div></section>
+    ${reportSummary ? `<button type="button" class="report-link row-between" ${action('growth-report')}><span><strong>${report === week ? '该周成长周报' : '上周成长周报'}</strong><span>练习${reportSummary.activeDays.size}天，记录${reportSummary.work}件作品</span></span><span class="arrow">查看 &gt;</span></button>` : ''}`;
+
 }
 function galleryOptions() {
   const names = new Set();
@@ -631,11 +842,11 @@ function profilePage() {
   const report = profileReport();
   return `${heading('个人空间', '我的')}
     <section class="card account row-between"><div><b>${ui.signedIn ? '11122223333' : '游客体验中'}</b><small>${ui.signedIn ? '数据已保留在当前设备（演示账号）' : '登录后可体验更多计划管理功能'}</small></div><button type="button" class="text-link" ${action(ui.signedIn ? 'logout' : 'login')}>${ui.signedIn ? '退出登录' : '登录/注册'} &gt;</button></section>
-    <div class="profile-metrics"><div>连续打卡<strong>${streak()} 天</strong></div><div>累计打卡<strong>${practiceRecords().length} 次</strong></div><div>累计作品<strong>${countWorks(practiceRecords())} 幅</strong></div></div>
+    <div class="profile-metrics"><div>连续打卡<strong>${streak()} 天</strong></div><div>累计打卡<strong>${practiceRecords().length} 次</strong></div><div>累计作品<strong>${countWorks(data.records)} 幅</strong></div></div>
     <section class="card profile-card"><h2>提醒功能</h2>
       <div class="setting-row"><span class="setting-icon">${icon('bell',18)}</span><div><h3>每日聚合提醒</h3><small>练习/连续保护·每日 19:30</small></div>${switchButton('每日聚合提醒',data.switches.daily,'daily')}</div>
       <div class="setting-row"><span class="setting-icon">${icon('chart',18)}</span><div><h3>上周周报提醒</h3><small>每周一·9:00</small></div>${switchButton('上周周报提醒',data.switches.weekly,'weekly')}</div>
-      <aside class="note">页面运行时按设备本地时间触发；<br>每日练习与连续保护合并成一张卡片，页面关闭时不保证触发。</aside>
+      <aside class="note">页面运行时按北京时间触发；<br>每日练习与连续保护合并成一张卡片，页面关闭时不保证触发。</aside>
     </section>
     <section class="card profile-card preview-links"><h2>提醒卡片预览</h2><button type="button" class="row-between" aria-label="查看每日聚合提醒" ${action('reminder')} ${disabled(!reminderAvailable())}><span>每日聚合提醒</span><span>查看 &gt;</span></button><button type="button" class="row-between" aria-label="查看上周成长周报" ${action('profile-report')} ${disabled(!report)}><span>上周成长周报</span><span>查看 &gt;</span></button></section>
     <aside class="account-note"><strong>账号说明</strong>游客可完整使用计划、打卡、作品与看板<br>本Demo不接入真实账号、云同步或系统通知<br>演示数据仅保存于本地</aside>`;
@@ -652,11 +863,12 @@ function managementDialog() {
   return `<header class="row-between"><h2 id="dialog-title">${backLabel('我的计划')}</h2><button type="button" class="new" ${action('new-plan')} ${disabled(atLimit)}>＋ 新建</button></header>
     <div class="management-filter">${[['all','全部',plans.length],['daily','每天',countDaily],['weekly','每周',plans.length-countDaily]].map(([key,label,count]) => `<button type="button" ${action('manage-filter')} ${arg(key)} ${pressed(ui.manageFilter === key)}>${label} ${count}</button>`).join('')}
     ${ui.signedIn ? '' : `<span class="guide">登录即可编辑计划状态<br><button type="button" ${action('login')}>去登录 &gt;</button></span>`}</div>
-    ${atLimit ? `<p class="helper">已达到 ${maxActive()} 个计划的上限（进行中和未开始）。${ui.signedIn ? '请先终止旧计划。' : '登录可扩容至 8 个，也可先终止旧计划。'}</p>` : ''}
+    ${atLimit ? `<p class="helper">已达到 ${maxActive()} 个计划的上限（未开始、进行中和已暂停）。${ui.signedIn ? '请先终止旧计划。' : '登录可扩容至 8 个，也可先终止旧计划。'}</p>` : ''}
     ${sorted.length ? sorted.map(plan => {
       const state = statusOf(plan);
       const config = configOn(plan,today());
-      return `<article class="plan-card ${state === 'paused' || state === 'future' ? 'muted' : ''}"><div class="row-between"><strong>${esc(config.name)}</strong><span class="quantity-pill">${config.qty} ${config.unit}</span></div><footer><b>${statusName[state]}</b><span>${repeatText(config,true)}</span><span class="plan-actions"><button type="button" ${action('stop')} ${arg(plan.id)} ${disabled(state === 'ended' || state === 'stopped')}>终止</button><button type="button" ${action('delete')} ${arg(plan.id)}>删除</button><button type="button" ${action('edit-plan')} ${arg(plan.id)} ${disabled(!ui.signedIn || state === 'future')}>编辑</button></span></footer></article>`;
+      const limited = ['active','future','paused'].includes(state) && !slotAvailableFor(plan);
+      return `<article class="plan-card ${state === 'paused' || state === 'future' || limited ? 'muted' : ''}"><div class="row-between"><strong>${esc(config.name)}</strong><span class="quantity-pill">${config.qty} ${config.unit}</span></div><footer><b>${statusName[state]}${limited ? ' · 等待名额' : ''}</b><span>${repeatText(config,true)}</span><span class="plan-actions"><button type="button" ${action('stop')} ${arg(plan.id)} ${disabled(state === 'ended' || state === 'stopped')}>终止</button><button type="button" ${action('delete')} ${arg(plan.id)}>删除</button><button type="button" ${action('edit-plan')} ${arg(plan.id)} ${disabled(!ui.signedIn || state === 'future')}>编辑</button></span></footer></article>`;
     }).join('') : emptyBox('暂无计划。可以点击「新建」添加练习计划。')}`;
 }
 const newConfig = () => ({name:'', start:today(), qty:1, unit:'张', repeat:'daily', days:[1,3,5], weekly:1, end:'open', endDate:'', target:10});
@@ -718,7 +930,7 @@ function editorDialog(layer) {
       <div class="field"><span class="field-label">结束方式</span>${segments('end',[['open','持续进行'],['date','指定日期'],['target','目标次数']],draft.end)}</div>
       <div class="field"><span class="field-label">完成判定</span><div class="rule-box">${endBox}</div></div>
       <div class="field row-between"><span class="field-label">计划日当天19:30提醒</span>${switchButton('计划日当天19:30提醒',layer.remind,'plan')}</div>
-      ${state === 'active' || state === 'paused' ? `<button type="button" class="outline" ${action('pause')} ${disabled(state === 'paused' && slotCount() >= maxActive())}>${state === 'paused' ? '恢复计划' : '暂停计划'}</button>${state === 'paused' && slotCount() >= maxActive() ? '<p class="helper">计划数量已达上限，请先释放名额。</p>' : ''}` : ''}
+      ${state === 'active' || state === 'paused' ? `<button type="button" class="outline" ${action('pause')}>${state === 'paused' ? '恢复计划' : '暂停计划'}</button>` : ''}
       <button type="submit" id="save-plan" class="solid" ${disabled(layer.busy || Object.values(errors).some(Boolean))}>${layer.busy ? '保存中…' : '保存计划'}</button>
     </form>`;
 }
@@ -726,7 +938,7 @@ function dateDialog(layer) {
   const year = +layer.month.slice(0,4);
   const month = +layer.month.slice(5,7);
   const first = `${layer.month}-01`;
-  const count = new Date(year,month,0).getDate();
+  const count = new Date(Date.UTC(year,month,0)).getUTCDate();
   return `<header class="row-between"><h2 id="dialog-title">${layer.field === 'start' ? '选择开始日期' : '选择结束日期'}</h2>${closeIcon()}</header>
     <div class="row-between"><button type="button" class="arrow" aria-label="上个月" ${action('month')} ${arg(-1)}>${icon('left',17)}</button><b>${year}年${month}月</b><button type="button" class="arrow" aria-label="下个月" ${action('month')} ${arg(1)}>${icon('right',17)}</button></div>
     <div class="month">${weekdayNames.map(name => `<span aria-hidden="true">${name}</span>`).join('')}${'<span aria-hidden="true"></span>'.repeat(weekDay(first))}${Array.from({length:count}, (_, index) => {
@@ -744,26 +956,26 @@ function detailDialog(record) {
     <dl><dt>所属计划</dt><dd>${esc(record.name)}</dd><dt>上传日期</dt><dd>${fullDate(record.date)}</dd><dt>打卡备注</dt><dd>${esc(record.note || '暂无备注')}</dd></dl>`;
 }
 function reportDialog(week) {
-  const stats = weekStats(week);
-  const delta = stats.activeDays.size - weekStats(plusDays(week,-7)).activeDays.size;
-  const deltaText = delta === 0 ? '与上周相同' : `较上期 ${delta > 0 ? `+${delta}天↑` : `${delta}天↓`}`;
-  const statsRows = [['上周计划统计',`${stats.rows.length} 个`],['完成计划数',`${stats.fulfilled} 个`],['新增作品',`${stats.work} 幅`],['打卡次数',`${stats.count} 次`],['坚持率',`${stats.rate}%`],['计划完成进度',`${stats.complete}/${stats.target}`]];
-  return `<header class="row-between"><h2 id="dialog-title">${backLabel('上周成长周报')}</h2><span class="subtle">第${weekNumber(week)}周</span></header>
-    <p class="subtle">${rangeText(week)} · 周一至周日</p>
-    <div class="summary"><p class="kicker">上周打卡</p><strong class="report-big">${stats.activeDays.size}<small> /7天</small></strong><span class="delta">${deltaText}</span></div>
-    <div class="summary"><dl class="results">${statsRows.map(([term,value]) => `<dt>${term}</dt><dd>${value}</dd>`).join('')}</dl><p class="helper" style="margin:15px 0">只差${stats.target - stats.complete}次打卡即可完成计划。<br>慢慢来，先完善，再完美！</p><p class="kicker">上周打卡情况</p>${dots(week,stats.activeDays)}</div>
+  const stats = reportStats(week);
+  const title = week === plusDays(thisWeek(),-7) || (!data.real && week === ARCHIVE) ? '上周成长周报' : '成长周报';
+  if (!stats) return `<header><h2 id="dialog-title">${backLabel(title)}</h2></header>${emptyBox('暂不可用')}`;
+  const {delta} = stats;
+  const deltaText = delta === null ? '环比 —' : delta === 0 ? '较上期 0 天' : `较上期 ${delta > 0 ? `+${delta}天↑` : `${delta}天↓`}`;
+  const statsRows = [['计划统计',`${stats.rows.length} 个`],['完成计划数',`${stats.fulfilled} 个`],['新增作品',`${stats.work} 幅`],['打卡次数',`${stats.count} 次`],['坚持率',`${stats.rate}%`],['计划完成进度',progressRatio(stats.complete,stats.target)]];
+  return `<header class="row-between"><h2 id="dialog-title">${backLabel(title)}</h2><span class="subtle">第${weekNumber(week)}周</span></header>
+    <p class="subtle">${rangeText(week)} · 北京时间</p>
+    <div class="summary"><p class="kicker">该周打卡</p><strong class="report-big">${stats.activeDays.size}<small> /7天</small></strong><span class="delta">${deltaText}</span></div>
+    <div class="summary"><dl class="results">${statsRows.map(([term,value]) => `<dt>${term}</dt><dd>${value}</dd>`).join('')}</dl>${progressBar('计划完成进度',stats.complete,stats.target)}<p class="kicker" style="margin-top:15px">该周打卡情况</p>${dots(week,stats.activeDays)}</div>
     <button type="button" class="solid orange" ${action('save-card')}>保存周报总结卡</button>`;
 }
 function shareDialog(week) {
   const stats = weekStats(week);
-  const end = plusDays(week, 6);
-  const finalActiveDay = [...stats.activeDays].sort().at(-1);
-  const continuous = finalActiveDay ? streakAt(finalActiveDay,stats.records) : 0;
-  const untilSunday = finalActiveDay ? daysSince(finalActiveDay,end) : 7;
+  if (stats.unavailable) return `<header><h2 id="dialog-title">${backLabel('分享总结卡')}</h2></header>${emptyBox('暂不可用')}`;
+  const continuous = stats.continuous;
   return `<header><h2 id="dialog-title">${backLabel('分享总结卡')}</h2></header><p class="subtle">自动生成 · 当前周期：${rangeText(week)}</p>
     <div class="summary"><p class="kicker">我的练习记录</p><h3>这一周，完成了 ${stats.activeDays.size} 天练习</h3><p class="kicker">把每一次完成，留在自己的成长轨迹里</p><hr>
     <div class="summary-stats"><div>连续打卡<strong>${continuous} 天</strong></div><div>有效打卡次数<strong>${stats.count} 次</strong></div><div>本周新增作品<strong>${stats.work} 件</strong></div></div>
-    <p class="helper">${untilSunday ? `还有${untilSunday}天，即可达成周活跃成就，查看完整周报哦～` : '每一次练习都值得记录。'}</p>
+    ${stats.stale ? '<p class="helper">数据未更新</p>' : ''}
     <p class="kicker" style="margin-top:23px">本周打卡情况</p>${dots(week,stats.activeDays)}<p class="helper">作品默认私有，仅在你主动分享时生成此总结卡</p></div>
     <button type="button" class="solid orange" ${action('save-card')}>保存分享卡</button><button type="button" class="outline" ${action('close')}>返回成长轨迹</button><p class="footnote">本页面只生成当前周期总结，不改变周报提醒口径</p>`;
 }
@@ -795,11 +1007,12 @@ const dialogViews = {
   reminder:['reminder',reminderDialog], login:['login',loginDialog], confirm:['confirm',confirmDialog], notice:['notice',noticeDialog]
 };
 
-let compressing=false,pendingFiles=[],pendingPlan=null,toastTimer=0;
+let compressing=false,pendingPlan=null,toastTimer=0;
 let renderedDay = today();
 const navItems=[['home','首页','home'],['growth','成长轨迹','star'],['gallery','作品集','book'],['profile','我的','profile']];
 function render(){
   const day = today();
+  persistSettlement();
   if (day !== renderedDay) {
     if (data.real && ui.week === monday(renderedDay)) ui.week = monday(day);
     renderedDay = day;
@@ -811,7 +1024,7 @@ function activateReal(){ui.week=thisWeek();chooseUpload(true)}
 function changePage(k){ui.page=k;render()}function editor(plan){push(editorLayer(plan))}
 function pick() {
   if (compressing) return;
-  const row = duePlans().find(item => item.plan.id === ui.uploadPlan);
+  const row = duePlans().find(item => item.canUpload && item.plan.id === ui.uploadPlan);
   if (!row) { toast('暂无可上传计划'); return; }
   pendingPlan = row.plan.id;
   const picker = $('#picker');
@@ -820,8 +1033,65 @@ function pick() {
 }
 function readImage(file){return new Promise((ok,no)=>{const fr=new FileReader();fr.onerror=no;fr.onload=()=>{const im=new Image();im.onload=()=>ok(im);im.onerror=no;im.src=fr.result};fr.readAsDataURL(file)})}
 async function compress(file){const im=await readImage(file),scale=Math.min(1,1280/Math.max(im.naturalWidth,im.naturalHeight)),c=document.createElement('canvas');c.width=Math.round(im.naturalWidth*scale);c.height=Math.round(im.naturalHeight*scale);c.getContext('2d').drawImage(im,0,0,c.width,c.height);const blob=await new Promise(ok=>c.toBlob(ok,'image/jpeg',.7));if(!blob||blob.size>512000)throw Error('size');return await new Promise((ok,no)=>{const fr=new FileReader();fr.onload=()=>ok(fr.result);fr.onerror=no;fr.readAsDataURL(blob)})}
-async function filesChanged(files){if(compressing||!files?.length||!pendingPlan)return;if(files.length>9){render();notice('每次可选择1–9张图片');return}compressing=true;render();try{pendingFiles=[];for(const f of files){if(!f.type.startsWith('image/'))throw Error('size');pendingFiles.push(await compress(f))}compressing=false;push({kind:'upload',note:'',busy:false})}catch{compressing=false;render();notice('图片体积过大，超出本地存储限制，请更换更小的图片后重试','图片处理失败',true,'repick')}}
-function submitUpload(note){const layer=ui.layers.findLast(x=>x.kind==='upload');if(!layer||!pendingFiles.length||!pendingPlan)return;layer.note=note;layer.busy=true;render();setTimeout(()=>{const p=visiblePlans().find(x=>x.id===pendingPlan);if(!p){layer.busy=false;render();notice('计划不可用，请重新选择');return}const config=configOn(p,today()),before=duePlans(),st=stateFor(p,config,today());const rec={id:id(),planId:p.id,name:config.name,date:today(),count:pendingFiles.length,images:pendingFiles.slice(),note,repeat:config.repeat,credit:!st.done,color:p.color||0,time:Date.now(),sample:false};try{commit(n=>{n.records.push(rec);n.real=true});activateReal();moveAfterUpload(before,p.id);ui.layers=ui.layers.filter(x=>x.kind!=='upload');pendingFiles=[];pendingPlan=null;render();toast('打卡成功，作品已保存')}catch{layer.busy=false;render();notice('本地保存失败，内容已保留，可重试','保存失败',true,'save')}} ,30)}
+async function filesChanged(files) {
+  if (compressing || !files?.length || !pendingPlan) return;
+  const planId = pendingPlan;
+  pendingPlan = null;
+  if (files.length > 9) { notice('每次可选择1–9张图片'); return; }
+  compressing = true;
+  render();
+  const images = [];
+  try {
+    for (const file of files) {
+      if (!file.type.startsWith('image/')) throw new Error('Invalid image');
+      images.push(await compress(file));
+    }
+  } catch {
+    compressing = false;
+    notice('图片处理失败，请更换图片后重试','图片处理失败',true,'repick');
+    return;
+  }
+  compressing = false;
+  push({kind:'upload',batchId:id(),planId,images,note:'',busy:false});
+}
+function submitUpload(note) {
+  const layer = currentLayer();
+  if (layer?.kind !== 'upload' || layer.busy) return;
+  layer.note = note;
+  layer.busy = true;
+  render();
+  setTimeout(() => {
+    if (currentLayer() !== layer) { layer.busy = false; return; }
+    const time = Date.now();
+    const date = dateKey(time);
+    const before = duePlans(date,time);
+    const row = before.find(item => item.canUpload && item.plan.id === layer.planId);
+    if (!row) {
+      layer.busy = false;
+      close();
+      notice('当前计划不可上传，请重新选择');
+      return;
+    }
+    const {plan,config,done} = row;
+    const record = {id:layer.batchId,batchId:layer.batchId,planId:plan.id,name:config.name,date,time,
+      count:layer.images.length,images:layer.images,note,repeat:config.repeat,credit:!done,
+      color:plan.color || 0,guest:!ui.signedIn,sample:false};
+    try {
+      commit(next => {
+        if (!next.records.some(item => item.id === record.id || item.batchId === record.batchId)) next.records.push(record);
+        next.real = true;
+      },'save',time);
+    } catch {
+      layer.busy = false;
+      notice('本地保存失败，内容已保留，可重试','保存失败',true,'save');
+      return;
+    }
+    ui.week = thisWeek();
+    moveAfterUpload(before,plan.id);
+    close();
+    toast(record.credit ? '打卡成功，作品已保存' : '仅归档，作品已保存');
+  },30);
+}
 function saveEditor(layer) {
   if (layer?.kind !== 'editor' || layer.busy) return;
   layer.triedName = true;
@@ -829,7 +1099,7 @@ function saveEditor(layer) {
   const plan = visiblePlans().find(item => item.id === layer.planId);
   if (layer.planId && !plan) { notice('该计划已删除'); return; }
   if (!plan && slotCount() >= maxActive()) {
-    notice(`进行中和尚未开始的计划合计已达 ${maxActive()} 个。`,'已达计划上限');
+    notice(`未开始、进行中和已暂停的计划合计已达 ${maxActive()} 个。`,'已达计划上限');
     return;
   }
 
@@ -870,18 +1140,30 @@ function saveEditor(layer) {
     toast('计划已保存');
   }
 }
-function clickAction(b){const a=b.dataset.action,v=b.dataset.value,l=currentLayer();switch(a){case'close':if(l?.mode==='saved-editor'&&ui.layers.at(-2)?.kind==='editor')ui.layers.pop();close();break;case'new-plan':if(slotCount()<maxActive())editor();break;case'manage':push({kind:'manage'});break;case'login':push({kind:'login',phone:'',code:'',error:'',busy:false});break;case'logout':ui.signedIn=false;render();toast('已退出登录');break;case'edit-plan':{const p=visiblePlans().find(x=>x.id===v);if(p&&ui.signedIn)editor(p);break}case'stop':case'delete':{const p=visiblePlans().find(x=>x.id===v);if(p)push({kind:'confirm',planId:v,mode:a==='stop'?'stop':'delete',name:configOn(p,today()).name});break}case'manage-filter':ui.manageFilter=v;render();break;case'confirm-op': {
+function clickAction(b){const a=b.dataset.action,v=b.dataset.value,l=currentLayer();switch(a){case'close':if(l?.mode==='saved-editor'&&ui.layers.at(-2)?.kind==='editor')ui.layers.pop();close();break;case'new-plan':if(slotCount()<maxActive())editor();break;case'manage':push({kind:'manage'});break;case'login':push({kind:'login',phone:'',code:'',error:'',busy:false});break;case'logout': {
+  const time = Date.now();
+  try { commit(next => changeCapacity(next,4,time),'',time); }
+  catch { notice('退出登录失败，请重试'); break; }
+  ui.signedIn = false;
+  render();
+  toast('已退出登录');
+  break;
+}
+case'edit-plan':{const p=visiblePlans().find(x=>x.id===v);if(p&&ui.signedIn)editor(p);break}case'stop':case'delete':{const p=visiblePlans().find(x=>x.id===v);if(p)push({kind:'confirm',planId:v,mode:a==='stop'?'stop':'delete',name:configOn(p,today()).name});break}case'manage-filter':ui.manageFilter=v;render();break;case'confirm-op': {
+  const plan = visiblePlans().find(item => item.id === l.planId);
+  if (!plan) { close(); break; }
+  const time = Date.now();
+  const date = dateKey(time);
+  const deleting = l.mode === 'delete';
+  const hasCredit = deleting && practiceRecords().some(record => record.planId === plan.id);
+  const archiveProgress = hasCredit ? deletionProgress(plan,time) : null;
   try {
     commit(next => {
-      const plan = next.plans.find(item => item.id === l.planId);
-      if (!plan) return;
-      const deleting = l.mode === 'delete';
-      if (deleting && !next.records.some(record => record.planId === plan.id)) {
-        next.plans = next.plans.filter(item => item.id !== plan.id);
-      } else {
-        plan.closed = {status:deleting ? 'deleted' : 'stopped',date:today(),time:Date.now()};
-      }
-    });
+      const entry = next.plans.find(item => item.id === plan.id);
+      const prior = entry.closed;
+      // Keep the closure date for historical eligibility even when the plan has no credited records.
+      entry.closed = deleting ? {status:'deleted',date,time,prior,archiveProgress} : {status:'stopped',date,time};
+    },'save',time);
   } catch { notice('保存失败，请重试'); break; }
   close();
   toast('计划状态已更新');
@@ -892,9 +1174,9 @@ case'pause': {
   const state = plan && statusOf(plan);
   if (state !== 'active' && state !== 'paused') break;
   const paused = state === 'active';
-  if (!paused && slotCount() >= maxActive()) break;
+  const time = Date.now();
   try {
-    commit(next => next.plans.find(item => item.id === plan.id).pauses.push({date:today(),paused}));
+    commit(next => next.plans.find(item => item.id === plan.id).pauses.push({date:dateKey(time),time,paused}),'save',time);
     render();
     toast(paused ? '计划已暂停' : '计划已恢复');
   } catch { notice('保存失败'); }
@@ -917,7 +1199,7 @@ case'repeat':l.draft.repeat=v;render();break;case'end':l.draft.end=v;render();br
   }
   break;
 }
-case'choose-date':{const value=v==='start'?l.draft.start:l.draft.endDate||today();push({kind:'calendar',field:v,selected:value,month:value.slice(0,7),start:l.draft.start});break}case'month':{const d=localDate(`${l.month}-01`);d.setMonth(d.getMonth()+ +v);l.month=dateKey(d).slice(0,7);render();break}case'day':{const ed=ui.layers.at(-2);ed.draft[l.field==='start'?'start':'endDate']=v;close();render();break}case'switch':if(l?.kind==='editor'){l.remind=!l.remind;render()}else try{commit(n=>n.switches[v]=!n.switches[v]);render()}catch{notice('设置保存失败')}break;
+case'choose-date':{const value=v==='start'?l.draft.start:l.draft.endDate||today();push({kind:'calendar',field:v,selected:value,month:value.slice(0,7),start:l.draft.start});break}case'month':{const [year,month]=l.month.split('-').map(Number);l.month=new Date(Date.UTC(year,month-1+Number(v),1)).toISOString().slice(0,7);render();break}case'day':{const ed=ui.layers.at(-2);ed.draft[l.field==='start'?'start':'endDate']=v;close();render();break}case'switch':if(l?.kind==='editor'){l.remind=!l.remind;render()}else try{commit(n=>n.switches[v]=!n.switches[v]);render()}catch{notice('设置保存失败')}break;
 case'pick':pick();break;case'select-upload':ui.uploadPlan=v;render();break;case'skip-upload':submitUpload('');break;case'retry':if(l.mode==='repick'){close();pick()}else if(l.mode==='save'){close();submitUpload(ui.layers.findLast(x=>x.kind==='upload')?.note||'')}else if(l.mode==='plans'){close();saveEditor(ui.layers.findLast(x=>x.kind==='editor'))}else close();break;case'detail':{const r=data.records.find(x=>x.id===v);if(r)push({kind:'detail',record:r});break}case'gallery-time':ui.galleryTime=v;ui.galleryLimit=6;render();break;case'gallery-dropdown':ui.dropdown=!ui.dropdown;render();break;case'gallery-plan':ui.galleryPlan=v;ui.galleryLimit=6;ui.dropdown=false;render();break;case'gallery-more':ui.galleryLimit=(ui.galleryLimit||6)+6;render();break;case'period':{const ps=periods();ui.week=ps[Math.max(0,Math.min(ps.length-1,ps.indexOf(ui.week)+ +v))];render();break}case'share':push({kind:'share',week:ui.week});break;case'growth-report':push({kind:'report',week:reportWeekFor(ui.week)});break;case'profile-report':push({kind:'report',week:profileReport()});break;case'save-card':close();toast('保存成功（演示）');break;case'reminder':if(reminderAvailable())push({kind:'reminder'});break;case'go-upload':ui.layers=[];ui.page='home';chooseUpload(true);render();setTimeout(()=>$('#upload-area').scrollIntoView({behavior:'smooth',block:'center'}),30);break;case'get-code':l.code=l.phone==='11122223333'?'0000':'';l.error=l.code?'':'请输入测试手机号';render();break}}
 function refreshEditorSave(layer, errors = editorErrors(layer)) {
   const save = $('#save-plan');
@@ -968,9 +1250,44 @@ function formInput(t,compositionEnd=false) {
   if (t.id === 'phone') l.phone = t.value.replace(/\D/g,'').slice(0,11);
   if (t.id === 'code') l.code = t.value.replace(/\D/g,'').slice(0,4);
 }
-document.addEventListener('click',e=>{const p=e.target.closest('[data-page]');if(p){changePage(p.dataset.page);return}const b=e.target.closest('[data-action]');if(b&&!b.disabled){clickAction(b);return}if(e.target.classList.contains('overlay')&&e.target.dataset.kind==='editor')close()});document.addEventListener('compositionstart',e=>{if(e.target.id==='plan-name')e.target.dataset.composing='true'});document.addEventListener('compositionend',e=>{if(e.target.id==='plan-name'){e.target.dataset.composing='false';formInput(e.target,true)}});document.addEventListener('input',e=>formInput(e.target));document.addEventListener('submit',e=>{e.preventDefault();if(e.target.id==='editor-form')saveEditor(currentLayer());if(e.target.id==='upload-form')submitUpload($('#upload-note').value);if(e.target.id==='login-form'){const l=currentLayer();if(l.phone==='11122223333'&&l.code==='0000'){l.busy=true;render();setTimeout(()=>{ui.signedIn=true;ui.layers=ui.layers.filter(x=>x.kind!=='login');render();toast('本地数据已保留并合并')},300)}else{l.error='手机号或验证码不正确';render()}}});$('#picker').addEventListener('change',e=>filesChanged(e.target.files));
+document.addEventListener('click',e=>{const p=e.target.closest('[data-page]');if(p){changePage(p.dataset.page);return}const b=e.target.closest('[data-action]');if(b&&!b.disabled){clickAction(b);return}if(e.target.classList.contains('overlay')&&e.target.dataset.kind==='editor')close()});document.addEventListener('compositionstart',e=>{if(e.target.id==='plan-name')e.target.dataset.composing='true'});document.addEventListener('compositionend',e=>{if(e.target.id==='plan-name'){e.target.dataset.composing='false';formInput(e.target,true)}});document.addEventListener('input',e=>formInput(e.target));function submitLogin(layer) {
+  if (layer?.kind !== 'login' || layer.busy) return;
+  if (layer.phone !== '11122223333' || layer.code !== '0000') {
+    layer.error = '手机号或验证码不正确';
+    render();
+    return;
+  }
+  layer.busy = true;
+  layer.error = '';
+  render();
+  setTimeout(() => {
+    if (currentLayer() !== layer) { layer.busy = false; return; }
+    const time = Date.now();
+    try {
+      commit(next => {
+        mergeGuestBatches(next);
+        changeCapacity(next,8,time);
+      },'merge',time);
+    } catch {
+      layer.busy = false;
+      layer.error = '本地数据合并失败，请重试';
+      render();
+      return;
+    }
+    ui.signedIn = true;
+    close();
+    toast('本地数据已保留并合并');
+  },300);
+}
+document.addEventListener('submit',event => {
+  event.preventDefault();
+  if (event.target.id === 'editor-form') saveEditor(currentLayer());
+  if (event.target.id === 'upload-form') submitUpload($('#upload-note').value);
+  if (event.target.id === 'login-form') submitLogin(currentLayer());
+});
+$('#picker').addEventListener('change',event => filesChanged(event.target.files));
 $('#picker').addEventListener('cancel',()=>{pendingPlan=null});
-function reminders(){if(ui.layers.length)return;const d=new Date(),m=d.getHours()*60+d.getMinutes(),day=today();if(m>=1170&&m<=1439&&data.switches.daily&&reminderAvailable()&&!data.fired[`d:${day}`])try{commit(n=>n.fired[`d:${day}`]=true);push({kind:'reminder',automatic:true})}catch{}if(d.getDay()===1&&m>=540&&m<=1439&&data.switches.weekly&&profileReport()&&!data.fired[`w:${thisWeek()}`])try{commit(n=>n.fired[`w:${thisWeek()}`]=true);push({kind:'report',week:profileReport(),automatic:true})}catch{}}
+function reminders(){if(ui.layers.length)return;const d=beijingClock(),m=d.getUTCHours()*60+d.getUTCMinutes(),day=today();if(m>=1170&&m<=1439&&data.switches.daily&&reminderAvailable()&&!data.fired[`d:${day}`])try{commit(n=>n.fired[`d:${day}`]=true);push({kind:'reminder',automatic:true})}catch{}if(d.getUTCDay()===1&&m>=540&&m<=1439&&data.switches.weekly&&profileReport()&&!data.fired[`w:${thisWeek()}`])try{commit(n=>n.fired[`w:${thisWeek()}`]=true);push({kind:'report',week:profileReport(),automatic:true})}catch{}}
 function refreshClock() {
   if (!ui.layers.length && today() !== renderedDay) render();
   $('#status-time').textContent = fmt.format(new Date());
