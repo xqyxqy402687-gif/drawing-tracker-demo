@@ -157,7 +157,6 @@ svg { display:block; flex-shrink:0 }
 .overlay { position:absolute; inset:0; z-index:5; background:#25211c70; display:flex; align-items:center; justify-content:center; padding:12px; }
 .overlay[data-kind=upload] { align-items:flex-end; padding-bottom:0 }
 .overlay[data-kind=share] { align-items:flex-end; padding:0 0 70px }
-.overlay[data-kind=manage] { align-items:flex-end; padding-bottom:16px }
 .overlay[data-kind=editor] { align-items:flex-start; padding-top:max(31px,4dvh); padding-bottom:50px }
 .overlay[data-kind=login] { background:var(--paper); padding:0; top:51px; align-items:stretch }
 .overlay[data-kind=reminder] { padding:0 }
@@ -210,16 +209,33 @@ svg { display:block; flex-shrink:0 }
 .month button[aria-pressed=true] { background:var(--selected); color:#5b3522; font-weight:700 }
 .month button:disabled { background:#eeece9; color:#777 }
 .calendar-dialog .arrow { padding:5px; min-width:32px; border-radius:6px; background:var(--cream) }
-.manage { max-height:min(100%,650px) }
+.manage { display:flex; flex-direction:column; overflow:hidden }
+.manage > :not(.management-list) { flex:none }
+.management-list {
+  --plan-row-height:68px;
+  --plan-row-gap:8px;
+  display:flex;
+  flex-direction:column;
+  gap:var(--plan-row-gap);
+  height:calc(5 * var(--plan-row-height) + 4 * var(--plan-row-gap));
+  min-height:0;
+  overflow-y:auto;
+  overscroll-behavior:contain;
+  scrollbar-width:thin;
+}
+.management-list:focus-visible { outline:2px solid #aa671f; outline-offset:-2px }
+.manage > .helper { margin-bottom:8px }
 .manage .new { background:var(--pink); border-radius:7px; padding:8px 12px; font-size:13px; color:#71442e; white-space:nowrap }
 .management-filter { display:flex; flex-wrap:wrap; align-items:center; gap:5px; margin-bottom:13px }
 .management-filter>button { border:1px solid #efe0d1; color:#85644c; padding:6px 7px; border-radius:7px; font-size:11px }
 .management-filter>button[aria-pressed=true] { background:#694630; color:white; border-color:#694630 }
 .management-filter .guide { margin-left:auto; text-align:right; color:#91643d; font-size:10px; line-height:1.4 }
-.plan-card { background:#f8efd5; padding:10px 12px; border-radius:12px; margin:8px 0; font-size:12px }
+.plan-card { flex:0 0 var(--plan-row-height); display:flex; flex-direction:column; justify-content:center; background:#f8efd5; padding:8px 12px; border-radius:12px; font-size:12px }
 .plan-card.muted { color:#897f73; background:#f7f0e4 }
 .plan-card .quantity-pill { background:#fffefb; border-radius:6px; padding:3px 6px; font-size:10px }
-.plan-card footer { margin-top:7px; display:flex; align-items:center; flex-wrap:wrap; gap:5px 8px; font-size:10px }
+.plan-card footer { margin-top:7px; display:flex; align-items:center; gap:8px; font-size:10px }
+.plan-card footer b,.plan-card .plan-actions { flex-shrink:0; white-space:nowrap }
+.plan-repeat { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .plan-card .plan-actions { margin-left:auto; display:flex; align-items:center; gap:9px }
 .plan-actions button { padding:5px 0; text-decoration:underline; text-underline-offset:2px }
 .upload-dialog { text-align:center; background:var(--white); padding:15px 13% 12px }
@@ -801,7 +817,7 @@ function growthPage() {
   const reportSummary = report && reportStats(report);
   const share = `<button type="button" class="share-button" ${action('share')}>${icon('share',16)} 分享</button>`;
   return `${heading('练习复盘', '成长轨迹', '', share)}
-    <div class="card metrics"><div><span>周坚持率</span><strong>${stats.unavailable ? '暂不可用' : stats.rate === null ? '—' : `${stats.rate}%`}</strong>${stats.rate === null ? '' : `<span>${stats.activeDays.size} / 7 天</span>`}${stats.stale ? '<span>未更新</span>' : ''}</div><div><span>周计划完成进度</span><strong>${stats.unavailable ? '暂不可用' : progressRatio(stats.complete,stats.target)}</strong>${progressBar('周计划完成进度',stats.complete,stats.target)}${stats.stale ? '<span>未更新</span>' : ''}</div></div>
+    <div class="card metrics"><div><span>周坚持率</span><strong>${stats.unavailable ? '暂不可用' : stats.rate === null ? '—' : `${stats.rate}%`}</strong>${stats.rate === null ? '' : `<span>${stats.activeDays.size} / 7 天</span>`}${stats.stale ? '<span>未更新</span>' : ''}</div><div><span>周计划完成进度</span><strong>${stats.unavailable ? '暂不可用' : progressRatio(stats.complete,stats.target)}</strong>${stats.unavailable || (!stats.target && stats.rate === null) ? '' : `<span>${stats.target ? '按计划分别统计' : '暂无目标计划'}</span>`}${stats.stale ? '<span>未更新</span>' : ''}</div></div>
     <section class="card calendar-week"><header class="row-between"><strong>${current ? '本周打卡' : '该周打卡'}</strong><span>${monthDay(week)}–${monthDay(plusDays(week,6))} · 第${weekNumber(week)}周</span></header>
       ${stats.unavailable ? emptyBox('暂不可用') : `<ol class="week-days">${weekDates(week).map((day,i) => `<li><div class="week-cell ${stats.activeDays.has(day) ? 'hit' : ''}" aria-label="${monthDay(day)} ${stats.activeDays.has(day) ? '有打卡' : '未打卡'}">${stats.activeDays.has(day) ? icon('checked',14) : ''}${+day.slice(-2)}</div><span>${weekdayNames[i]}</span></li>`).join('')}</ol>
       <p class="tiny-rule">同一天多次打卡按1个活跃日统计</p>`}
@@ -846,7 +862,7 @@ function profilePage() {
     <section class="card profile-card"><h2>提醒功能</h2>
       <div class="setting-row"><span class="setting-icon">${icon('bell',18)}</span><div><h3>每日聚合提醒</h3><small>练习/连续保护·每日 19:30</small></div>${switchButton('每日聚合提醒',data.switches.daily,'daily')}</div>
       <div class="setting-row"><span class="setting-icon">${icon('chart',18)}</span><div><h3>上周周报提醒</h3><small>每周一·9:00</small></div>${switchButton('上周周报提醒',data.switches.weekly,'weekly')}</div>
-      <aside class="note">页面运行时按北京时间触发；<br>每日练习与连续保护合并成一张卡片，页面关闭时不保证触发。</aside>
+      <aside class="note">页面运行时按系统时间触发；<br>每日练习与连续保护合并成一张卡片，页面关闭时不保证触发。</aside>
     </section>
     <section class="card profile-card preview-links"><h2>提醒卡片预览</h2><button type="button" class="row-between" aria-label="查看每日聚合提醒" ${action('reminder')} ${disabled(!reminderAvailable())}><span>每日聚合提醒</span><span>查看 &gt;</span></button><button type="button" class="row-between" aria-label="查看上周成长周报" ${action('profile-report')} ${disabled(!report)}><span>上周成长周报</span><span>查看 &gt;</span></button></section>
     <aside class="account-note"><strong>账号说明</strong>游客可完整使用计划、打卡、作品与看板<br>本Demo不接入真实账号、云同步或系统通知<br>演示数据仅保存于本地</aside>`;
@@ -864,12 +880,14 @@ function managementDialog() {
     <div class="management-filter">${[['all','全部',plans.length],['daily','每天',countDaily],['weekly','每周',plans.length-countDaily]].map(([key,label,count]) => `<button type="button" ${action('manage-filter')} ${arg(key)} ${pressed(ui.manageFilter === key)}>${label} ${count}</button>`).join('')}
     ${ui.signedIn ? '' : `<span class="guide">登录即可编辑计划状态<br><button type="button" ${action('login')}>去登录 &gt;</button></span>`}</div>
     ${atLimit ? `<p class="helper">已达到 ${maxActive()} 个计划的上限（未开始、进行中和已暂停）。${ui.signedIn ? '请先终止旧计划。' : '登录可扩容至 8 个，也可先终止旧计划。'}</p>` : ''}
+    <div class="management-list" role="region" aria-label="计划列表" tabindex="0" data-filter="${ui.manageFilter}">
     ${sorted.length ? sorted.map(plan => {
       const state = statusOf(plan);
       const config = configOn(plan,today());
       const limited = ['active','future','paused'].includes(state) && !slotAvailableFor(plan);
-      return `<article class="plan-card ${state === 'paused' || state === 'future' || limited ? 'muted' : ''}"><div class="row-between"><strong>${esc(config.name)}</strong><span class="quantity-pill">${config.qty} ${config.unit}</span></div><footer><b>${statusName[state]}${limited ? ' · 等待名额' : ''}</b><span>${repeatText(config,true)}</span><span class="plan-actions"><button type="button" ${action('stop')} ${arg(plan.id)} ${disabled(state === 'ended' || state === 'stopped')}>终止</button><button type="button" ${action('delete')} ${arg(plan.id)}>删除</button><button type="button" ${action('edit-plan')} ${arg(plan.id)} ${disabled(!ui.signedIn || state === 'future')}>编辑</button></span></footer></article>`;
-    }).join('') : emptyBox('暂无计划。可以点击「新建」添加练习计划。')}`;
+      return `<article class="plan-card ${state === 'paused' || state === 'future' || limited ? 'muted' : ''}"><div class="row-between"><strong>${esc(config.name)}</strong><span class="quantity-pill">${config.qty} ${config.unit}</span></div><footer><b>${statusName[state]}${limited ? ' · 等待名额' : ''}</b><span class="plan-repeat" title="${esc(repeatText(config))}">${repeatText(config,true)}</span><span class="plan-actions"><button type="button" ${action('stop')} ${arg(plan.id)} ${disabled(state === 'ended' || state === 'stopped')}>终止</button><button type="button" ${action('delete')} ${arg(plan.id)}>删除</button><button type="button" ${action('edit-plan')} ${arg(plan.id)} ${disabled(!ui.signedIn)}>编辑</button></span></footer></article>`;
+    }).join('') : emptyBox('暂无计划。可以点击「新建」添加练习计划。')}
+    </div>`;
 }
 const newConfig = () => ({name:'', start:today(), qty:1, unit:'张', repeat:'daily', days:[1,3,5], weekly:1, end:'open', endDate:'', target:10});
 const planDetailKeys = ['name','start','qty','unit','repeat','days','weekly','end','endDate','target'];
@@ -1017,7 +1035,14 @@ function render(){
     if (data.real && ui.week === monday(renderedDay)) ui.week = monday(day);
     renderedDay = day;
   }
-  const active=document.getElementById(`view-${ui.page}`),scrolls={};for(const [k] of navItems)scrolls[k]=$(`#view-${k}`).scrollTop;for(const [k,fn] of [['home',homePage],['growth',growthPage],['gallery',galleryPage],['profile',profilePage]]){const el=$(`#view-${k}`);el.innerHTML=fn();el.hidden=k!==ui.page;el.scrollTop=k===ui.page?(active?.scrollTop||scrolls[k]):scrolls[k]}$('#nav').innerHTML=navItems.map(([k,n,i])=>`<button data-page="${k}" aria-current="${ui.page===k?'page':'false'}">${icon(i,21)}<span>${n}</span></button>`).join('');$('#status-time').textContent=fmt.format(new Date());$('#system-icons').textContent='●●●  ◖  ▰';$('#layers').innerHTML=ui.layers.map((l,i)=>{const [cls,fn]=dialogViews[l.kind]||[];return fn?`<div class="overlay" data-kind="${cls}" data-layer="${i}"><section class="dialog ${cls}" role="dialog" aria-modal="true" aria-labelledby="dialog-title" tabindex="-1">${fn(l)}</section></div>`:''}).join('')}
+  const previousManagementList = $('.management-list');
+  const managementScroll = previousManagementList?.scrollTop ?? 0;
+  const active=document.getElementById(`view-${ui.page}`),scrolls={};for(const [k] of navItems)scrolls[k]=$(`#view-${k}`).scrollTop;for(const [k,fn] of [['home',homePage],['growth',growthPage],['gallery',galleryPage],['profile',profilePage]]){const el=$(`#view-${k}`);el.innerHTML=fn();el.hidden=k!==ui.page;el.scrollTop=k===ui.page?(active?.scrollTop||scrolls[k]):scrolls[k]}$('#nav').innerHTML=navItems.map(([k,n,i])=>`<button data-page="${k}" aria-current="${ui.page===k?'page':'false'}">${icon(i,21)}<span>${n}</span></button>`).join('');$('#status-time').textContent=fmt.format(new Date());$('#system-icons').textContent='●●●  ◖  ▰';$('#layers').innerHTML=ui.layers.map((l,i)=>{const [cls,fn]=dialogViews[l.kind]||[];return fn?`<div class="overlay" data-kind="${cls}" data-layer="${i}"><section class="dialog ${cls}" role="dialog" aria-modal="true" aria-labelledby="dialog-title" tabindex="-1">${fn(l)}</section></div>`:''}).join('');
+  const managementList = $('.management-list');
+  if (managementList && previousManagementList?.dataset.filter === managementList.dataset.filter) {
+    managementList.scrollTop = managementScroll;
+  }
+}
 function toast(text){const el=$('#toast');el.textContent=text;el.hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.hidden=true,2400)}
 function push(layer){ui.layers.push(layer);render();setTimeout(()=>$('.overlay:last-child .dialog')?.focus(),0)}function close(){ui.layers.pop();render()}function notice(message,title='操作提示',retry=false,mode=''){push({kind:'notice',message,title,retry,mode})}
 function activateReal(){ui.week=thisWeek();chooseUpload(true)}
@@ -1287,7 +1312,28 @@ document.addEventListener('submit',event => {
 });
 $('#picker').addEventListener('change',event => filesChanged(event.target.files));
 $('#picker').addEventListener('cancel',()=>{pendingPlan=null});
-function reminders(){if(ui.layers.length)return;const d=beijingClock(),m=d.getUTCHours()*60+d.getUTCMinutes(),day=today();if(m>=1170&&m<=1439&&data.switches.daily&&reminderAvailable()&&!data.fired[`d:${day}`])try{commit(n=>n.fired[`d:${day}`]=true);push({kind:'reminder',automatic:true})}catch{}if(d.getUTCDay()===1&&m>=540&&m<=1439&&data.switches.weekly&&profileReport()&&!data.fired[`w:${thisWeek()}`])try{commit(n=>n.fired[`w:${thisWeek()}`]=true);push({kind:'report',week:profileReport(),automatic:true})}catch{}}
+function reminders() {
+  if (ui.layers.length) return;
+  const now = new Date();
+  const minute = now.getHours() * 60 + now.getMinutes();
+  const day = [now.getFullYear(), pad(now.getMonth() + 1), pad(now.getDate())].join('-');
+  const dailyKey = 'd:' + day;
+  if (minute >= 19 * 60 + 30 && data.switches.daily && !data.fired[dailyKey] && reminderAvailable()) {
+    try {
+      commit(store => store.fired[dailyKey] = true);
+      push({kind:'reminder', automatic:true});
+    } catch {}
+  }
+  const weeklyKey = 'w:' + day;
+  if (now.getDay() === 1 && minute >= 9 * 60 && data.switches.weekly && !data.fired[weeklyKey]) {
+    const week = profileReport();
+    if (!week) return;
+    try {
+      commit(store => store.fired[weeklyKey] = true);
+      push({kind:'report', week, automatic:true});
+    } catch {}
+  }
+}
 function refreshClock() {
   if (!ui.layers.length && today() !== renderedDay) render();
   $('#status-time').textContent = fmt.format(new Date());
